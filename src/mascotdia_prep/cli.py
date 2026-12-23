@@ -14,11 +14,24 @@ from loguru import logger
 from rich.console import Console
 from rich.table import Table
 
+from mascotdia_prep.mascot_io import MascotPSM, parse_mascot_results
 from mascotdia_prep.mgf_writer import (
     convert_run_to_mascot_dia_mgf,
     median_isolation_width,
 )
 from mascotdia_prep.models import ConversionConfig, ConversionStats, Ms2DeisotopeMode
+from mascotdia_prep.proteobench_io import (
+    ProteoBenchLayout,
+    write_proteobench_params_file,
+    write_proteobench_tsv,
+)
+from mascotdia_prep.quantification import (
+    IonQuantTable,
+    QuantificationConfig,
+    QuantSignal,
+    build_precursor_ion_library,
+    quantify_run_precursor_ions,
+)
 from mascotdia_prep.readers import load_ms_run
 
 CliPreset = Literal["auto", "astral", "orbitrap"]
@@ -62,8 +75,28 @@ def _discover_inputs(inputs: list[Path]) -> list[Path]:
         else:
             resolved.append(item)
 
+    if resolved:
+        return resolved
+    raise ValueError("No .raw, .mzML, or .mzML.gz files found in provided inputs.")
+
+
+def _discover_mascot_files(inputs: list[Path]) -> list[Path]:
+    """Expand paths/directories into Mascot `.mzid`, `.mzid.gz`, `.csv`, or `.dat`."""
+    resolved: list[Path] = []
+    valid_exts = (".mzid", ".mzid.gz", ".csv", ".dat")
+    for item in inputs:
+        if not item.exists():
+            raise FileNotFoundError(f"Mascot result path not found: {item}")
+        if item.is_dir():
+            for child in sorted(item.iterdir()):
+                if child.is_file() and child.name.lower().endswith(valid_exts):
+                    resolved.append(child)
+        else:
+            resolved.append(item)
     if not resolved:
-        raise ValueError("No .raw, .mzML, or .mzML.gz files found in provided inputs.")
+        raise ValueError(
+            "No Mascot result files (.mzid, .mzid.gz, .csv, .dat) found in inputs."
+        )
     return resolved
 
 
@@ -105,6 +138,8 @@ def _build_effective_config(
     unfragmented: bool | None,
     complementary: bool | None,
     strip_window_ms2: bool | None,
+    apex_cycles: int | None,
+    apex_window_s: float | None,
     top_n_per_100da: int | None,
     max_ms2_peaks: int | None,
     min_ms2_peaks: int | None,
@@ -138,6 +173,10 @@ def _build_effective_config(
         updates["enable_ms2_complementary"] = complementary
     if strip_window_ms2 is not None:
         updates["strip_isolation_window_ms2"] = strip_window_ms2
+    if apex_cycles is not None:
+        updates["apex_max_cycles"] = apex_cycles
+    if apex_window_s is not None:
+        updates["apex_window_seconds"] = apex_window_s
     if top_n_per_100da is not None:
         updates["top_n_per_100da"] = top_n_per_100da
     if max_ms2_peaks is not None:
@@ -271,6 +310,21 @@ def convert(
         bool | None,
         Parameter(help="Strip residual unfragmented precursor peaks from MS2 output."),
     ] = None,
+    apex_cycles: Annotated[
+        int | None,
+        Parameter(
+            help=(
+                "Keep only N DIA cycles around each precursor's chromatographic MS1 "
+                "apex (Astral default: 1, Orbitrap: 2; 0 disables apex filtering)."
+            )
+        ),
+    ] = None,
+    apex_window_s: Annotated[
+        float | None,
+        Parameter(
+            help="Sliding RT half-window (s) used to locate local MS1 elution apex."
+        ),
+    ] = None,
     top_n_per_100da: Annotated[
         int | None,
         Parameter(help="Maximum MS2 peaks retained per 100 Da window."),
@@ -332,6 +386,8 @@ def convert(
             unfragmented=unfragmented,
             complementary=complementary,
             strip_window_ms2=strip_window_ms2,
+            apex_cycles=apex_cycles,
+            apex_window_s=apex_window_s,
             top_n_per_100da=top_n_per_100da,
             max_ms2_peaks=max_ms2_peaks,
             min_ms2_peaks=min_ms2_peaks,
@@ -444,6 +500,184 @@ def inspect(
         f"{med_ms1_peaks:,.0f} / {med_ms2_peaks:,.0f}",
     )
     console.print(table)
+
+
+@app.command
+def quantify(
+    *,
+    mascot: Annotated[
+        list[Path],
+        Parameter(
+            name=["--mascot", "-m"],
+            consume_multiple=True,
+            help=(
+                "One or more Mascot Server 3.2 exports (.mzid, .mzid.gz, .csv, .dat) "
+                "or folders."
+            ),
+        ),
+    ],
+    raw: Annotated[
+        list[Path],
+        Parameter(
+            name=["--raw", "-r"],
+            consume_multiple=True,
+            help="One or more Thermo .raw / .mzML / .mzML.gz files or folders.",
+        ),
+    ],
+    output: Annotated[
+        Path,
+        Parameter(
+            name=["--output", "-o"],
+            help="Destination ProteoBench Custom .tsv file path.",
+        ),
+    ] = Path("proteobench_mascotdia_ions.tsv"),
+    quant_signal: Annotated[
+        QuantSignal,
+        Parameter(
+            name=["--quant-signal", "-s"],
+            help=(
+                "XIC signal per precursor ion: 'ms2' (top-N co-eluting b/y fragment "
+                "XICs, default) or 'ms1' (M0..M+2 Orbitrap isotope XICs)."
+            ),
+        ),
+    ] = "ms2",
+    fdr: Annotated[
+        float,
+        Parameter(help="Maximum PSM FDR q-value retained (default: 0.01)."),
+    ] = 0.01,
+    ms1_ppm: Annotated[
+        float,
+        Parameter(help="MS1 isotope XIC mass tolerance in ppm."),
+    ] = 8.0,
+    ms2_ppm: Annotated[
+        float,
+        Parameter(help="MS2 b/y fragment XIC mass tolerance in ppm."),
+    ] = 15.0,
+    top_n_fragments: Annotated[
+        int,
+        Parameter(help="Number of top co-eluting b/y fragment XIC areas summed."),
+    ] = 6,
+    min_fragments: Annotated[
+        int,
+        Parameter(help="Minimum co-eluting b/y transitions required in MS2 mode."),
+    ] = 3,
+    min_corr: Annotated[
+        float,
+        Parameter(help="Minimum fragment Pearson co-elution correlation."),
+    ] = 0.65,
+    direct_rt_window_s: Annotated[
+        float,
+        Parameter(help="RT extraction half-window (s) for directly identified ions."),
+    ] = 15.0,
+    aligned_rt_window_s: Annotated[
+        float,
+        Parameter(help="RT extraction half-window (s) for cross-run aligned ions."),
+    ] = 25.0,
+    layout: Annotated[
+        ProteoBenchLayout,
+        Parameter(help="ProteoBench table layout: 'wide' (default) or 'long'."),
+    ] = "wide",
+    processes: Annotated[
+        int,
+        Parameter(
+            name=["--processes", "-j"], help="Worker processes for .raw loading."
+        ),
+    ] = 4,
+    verbose: Annotated[
+        bool,
+        Parameter(name=["--verbose", "-v"], help="Enable debug logging."),
+    ] = False,
+) -> None:
+    """Quantify Mascot 3.2 DIA precursor ions across runs and export ProteoBench TSV."""
+    _configure_logging(verbose)
+    t0 = time.perf_counter()
+
+    mascot_files = _discover_mascot_files(mascot)
+    raw_files = _discover_inputs(raw)
+
+    all_psms: list[MascotPSM] = []
+    for m_path in mascot_files:
+        all_psms.extend(parse_mascot_results(m_path, fdr_threshold=fdr))
+
+    if not all_psms:
+        raise ValueError(
+            f"No target PSMs passed FDR <= {fdr} across {len(mascot_files)} file(s)."
+        )
+
+    ions = build_precursor_ion_library(all_psms)
+    logger.info(
+        "Built experiment library of {} unique precursor ions from {} PSMs.",
+        len(ions),
+        len(all_psms),
+    )
+
+    q_cfg = QuantificationConfig(
+        signal=quant_signal,
+        fdr_threshold=fdr,
+        ms1_ppm=ms1_ppm,
+        ms2_ppm=ms2_ppm,
+        top_n_fragments=top_n_fragments,
+        min_coeluting_fragments=min_fragments,
+        min_fragment_correlation=min_corr,
+        direct_rt_window_s=direct_rt_window_s,
+        aligned_rt_window_s=aligned_rt_window_s,
+    )
+    loader_cfg = ConversionConfig(raw_reader_processes=processes)
+
+    run_names: list[str] = []
+    quant_cols: list[np.ndarray] = []
+    for r_path in raw_files:
+        ms_run = load_ms_run(r_path, config=loader_cfg)
+        logger.info(
+            "Quantifying {} precursor ions in '{}' (signal={})...",
+            len(ions),
+            ms_run.source_name,
+            quant_signal,
+        )
+        areas = quantify_run_precursor_ions(ms_run, ions, q_cfg)
+        run_names.append(ms_run.source_name)
+        quant_cols.append(areas)
+
+    intensity_matrix = np.column_stack(quant_cols)
+    quant_table = IonQuantTable(
+        ions=ions,
+        run_names=tuple(run_names),
+        intensities=intensity_matrix,
+    )
+
+    n_written = write_proteobench_tsv(quant_table, output, layout=layout)
+    params_path = output.with_suffix(".params.txt")
+    write_proteobench_params_file(
+        params_path=params_path,
+        config=q_cfg,
+        run_names=quant_table.run_names,
+        n_total_psms=len(all_psms),
+        n_library_ions=len(ions),
+        n_quantified_ions=n_written,
+    )
+    elapsed = time.perf_counter() - t0
+
+    summary = Table(
+        title="Mascot 3.2 DIA Precursor-Ion Quantification (ProteoBench)",
+        show_header=True,
+        header_style="bold magenta",
+    )
+    summary.add_column("Metric / Run", style="bold")
+    summary.add_column("Value", justify="right")
+    summary.add_row("Quantification Signal", f"{quant_signal.upper()} XIC area")
+    summary.add_row(f"Validated Target PSMs (FDR <= {fdr:.2%})", f"{len(all_psms):,}")
+    summary.add_row("Library Precursor Ions", f"{len(ions):,}")
+    summary.add_row("Quantified Precursor Ions (>=1 run)", f"{n_written:,}")
+    full_comp = int(np.sum(np.all(intensity_matrix > 0.0, axis=1)))
+    summary.add_row("Complete Precursor Ions (all runs)", f"{full_comp:,}")
+    for j, rname in enumerate(run_names):
+        cnt = int(np.sum(intensity_matrix[:, j] > 0.0))
+        pct = 100.0 * cnt / max(1, len(ions))
+        summary.add_row(f"  {rname}", f"{cnt:,} ({pct:.1f}%)")
+    summary.add_row("ProteoBench TSV Output", str(output))
+    summary.add_row("Parameters Log", str(params_path))
+    summary.add_row("Total Wall Time", f"{elapsed:.2f}s")
+    console.print(summary)
 
 
 def main() -> None:

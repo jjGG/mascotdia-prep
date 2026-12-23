@@ -48,6 +48,11 @@ class ConversionConfig(BaseModel):
             - "off": Keep raw centroided fragment peaks without de-isotoping.
         strip_isolation_window_ms2: Remove residual unfragmented precursor peaks inside
             the isolation window `[lower - 0.15, upper + 1.25]` from output fragments.
+        apex_max_cycles: Number of DIA cycles kept around each precursor's local
+            chromatographic elution apex (`1` = single closest apex cycle, `2` = +/-1
+            cycle around apex, `0` = disable apex gating and emit all cycles).
+        apex_window_seconds: Half-width (seconds) of the sliding RT window used to
+            locate each precursor's local MS1 chromatographic apex.
         top_n_per_100da: Maximum MS2 fragment peaks kept per 100 Da window.
         max_ms2_peaks: Maximum total MS2 fragment peaks written per spectrum.
         min_ms2_peaks: Minimum cleaned MS2 fragment peaks required to emit a spectrum.
@@ -73,8 +78,10 @@ class ConversionConfig(BaseModel):
     complementary_top_peaks: int = Field(default=50, ge=10, le=150)
     ms2_deisotope: Ms2DeisotopeMode = "keep_mz"
     strip_isolation_window_ms2: bool = True
-    top_n_per_100da: int = Field(default=15, ge=1, le=200)
-    max_ms2_peaks: int = Field(default=300, ge=10, le=5000)
+    apex_max_cycles: int = Field(default=1, ge=0, le=20)
+    apex_window_seconds: float = Field(default=7.5, gt=1.0, le=120.0)
+    top_n_per_100da: int = Field(default=12, ge=1, le=200)
+    max_ms2_peaks: int = Field(default=150, ge=10, le=5000)
     min_ms2_peaks: int = Field(default=8, ge=1, le=500)
     default_isolation_width_da: float = Field(default=2.0, gt=0.2, le=100.0)
     raw_reader_processes: int = Field(default=4, ge=1, le=32)
@@ -116,8 +123,10 @@ class ConversionConfig(BaseModel):
                     max_complementary_window_da=10.0,
                     min_complementary_pairs=3,
                     ms2_deisotope="keep_mz",
-                    top_n_per_100da=15,
-                    max_ms2_peaks=300,
+                    apex_max_cycles=1,
+                    apex_window_seconds=7.5,
+                    top_n_per_100da=12,
+                    max_ms2_peaks=150,
                     min_ms2_peaks=8,
                     default_isolation_width_da=2.0,
                 )
@@ -137,8 +146,10 @@ class ConversionConfig(BaseModel):
                     max_complementary_window_da=12.0,
                     min_complementary_pairs=4,
                     ms2_deisotope="keep_mz",
-                    top_n_per_100da=20,
-                    max_ms2_peaks=400,
+                    apex_max_cycles=2,
+                    apex_window_seconds=10.0,
+                    top_n_per_100da=15,
+                    max_ms2_peaks=250,
                     min_ms2_peaks=8,
                     default_isolation_width_da=8.0,
                 )

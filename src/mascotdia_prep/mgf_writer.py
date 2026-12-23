@@ -144,7 +144,7 @@ def write_mascot_dia_mgf(
 
             for p in range(ps, pe):
                 chunk_lines.append(
-                    f"PEPMASS={p_mz[p]:.5f} {p_int[p]:.1f} {int(p_z[p])}+\n"
+                    f"PEPMASS={p_mz[p]:.5f} {p_int[p]:.0f} {int(p_z[p])}+\n"
                 )
 
             fs = int(f_offsets[w])
@@ -152,9 +152,9 @@ def write_mascot_dia_mgf(
             for f in range(fs, fe):
                 zc = int(f_z[f])
                 if zc >= 3:
-                    chunk_lines.append(f"{f_mz[f]:.5f} {f_int[f]:.1f} {zc}+\n")
+                    chunk_lines.append(f"{f_mz[f]:.4f} {f_int[f]:.0f} {zc}+\n")
                 else:
-                    chunk_lines.append(f"{f_mz[f]:.5f} {f_int[f]:.1f}\n")
+                    chunk_lines.append(f"{f_mz[f]:.4f} {f_int[f]:.0f}\n")
 
             chunk_lines.append("END IONS\n\n")
             queries_in_current_file += n_q

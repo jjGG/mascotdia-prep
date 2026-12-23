@@ -300,3 +300,62 @@ def test_ftms_sideband_and_monster_preblip_rejection() -> None:
     assert emz.shape[0] == 1
     np.testing.assert_allclose(emz[0], 414.71460, atol=1e-5)
     assert int(ez[0]) == 2
+
+
+def test_chromatographic_apex_gating_prunes_lc_tails() -> None:
+    """Verify apex_max_cycles=1 emits only the apex of a 9-cycle LC elution peak."""
+    # Simulate 9 DIA cycles (every 2.0 s from t=100..116 s) with a Gaussian MS1 peak
+    # centered at t=108.0 s.
+    rts_cycle = np.arange(100.0, 118.0, 2.0, dtype=np.float64)
+    frag_mz = np.linspace(180.1, 820.4, 10, dtype=np.float64)
+    frag_int = np.full(10, 1.5e4, dtype=np.float32)
+
+    ms_levels: list[int] = []
+    rts: list[float] = []
+    iso_lo: list[float] = []
+    iso_hi: list[float] = []
+    counts: list[int] = []
+    mz_blocks: list[np.ndarray] = []
+    int_blocks: list[np.ndarray] = []
+
+    for rt_c in rts_cycle:
+        height = float(1.0e6 * np.exp(-0.5 * ((rt_c - 108.0) / 3.0) ** 2))
+        m1_mz, m1_int = _make_averagine_cluster(500.2500, 2, height)
+        ms_levels.extend([1, 2])
+        rts.extend([float(rt_c), float(rt_c + 0.2)])
+        iso_lo.extend([-1.0, 499.0])
+        iso_hi.extend([-1.0, 501.0])
+        counts.extend([m1_mz.size, frag_mz.size])
+        mz_blocks.extend([m1_mz, frag_mz])
+        int_blocks.extend([m1_int, frag_int])
+
+    offsets = np.empty(len(counts) + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(np.array(counts, dtype=np.int64), out=offsets[1:])
+
+    run = MSRun(
+        source_name="apex_gate_test",
+        scan_numbers=np.arange(1, len(counts) + 1, dtype=np.int32),
+        ms_levels=np.array(ms_levels, dtype=np.int8),
+        rt_seconds=np.array(rts, dtype=np.float64),
+        isolation_lower_mz=np.array(iso_lo, dtype=np.float64),
+        isolation_upper_mz=np.array(iso_hi, dtype=np.float64),
+        analyzers=("Astral", "FTMS"),
+        peak_offsets=offsets,
+        peak_mz=np.concatenate(mz_blocks),
+        peak_intensity=np.concatenate(int_blocks),
+    )
+
+    cfg_unfiltered = ConversionConfig.from_preset("astral").model_copy(
+        update={"apex_max_cycles": 0, "enable_ms2_complementary": False}
+    )
+    batch_all = process_dia_run(run, cfg_unfiltered)
+    assert batch_all.ms2_scan_indices.shape[0] == 9
+
+    cfg_apex = ConversionConfig.from_preset("astral").model_copy(
+        update={"apex_max_cycles": 1, "enable_ms2_complementary": False}
+    )
+    batch_apex = process_dia_run(run, cfg_apex)
+    assert 1 <= batch_apex.ms2_scan_indices.shape[0] <= 2
+    written_rts = run.rt_seconds[batch_apex.ms2_scan_indices]
+    assert np.all(np.abs(written_rts - 108.2) <= 2.2)

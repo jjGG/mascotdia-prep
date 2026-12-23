@@ -1,6 +1,6 @@
 # mascotdia-prep
 
-Generate **Mascot Server 3.2 DIA** multi-`PEPMASS` MGF peak lists directly from **Thermo Orbitrap** and **Thermo Orbitrap Astral** DIA data (`.raw`, `.mzML`, `.mzML.gz`) on Linux and macOS — **without Mascot Distiller**.
+Generate **Mascot Server 3.2 DIA** multi-`PEPMASS` MGF peak lists and perform **precursor-ion DIA XIC quantification** (ready for **ProteoBench** upload) directly from **Thermo Orbitrap** and **Thermo Orbitrap Astral** DIA data (`.raw`, `.mzML`, `.mzML.gz`) on Linux and macOS — **without Mascot Distiller**.
 
 ## Background
 
@@ -9,13 +9,17 @@ Mascot Server 3.2 introduces spectrum-centric DIA database searching (`Mascot DI
 1. `DATA_INDEPENDENT_ACQUISITION=1` in the file header (enabling Mascot 3.2's noise-resistant chimeric DIA scoring model).
 2. Multiple `PEPMASS=<m/z> <intensity> <charge>+` entries inside each `BEGIN IONS ... END IONS` block (one per candidate precursor inside that scan's DIA isolation window) alongside `RTINSECONDS=` for built-in **MS²Rescore (DeepLC + MS²PIP) + Percolator** rescoring.
 
-`mascotdia-prep` replaces Mascot Distiller's raw preprocessing and two-stage precursor detection in a standalone Numba-accelerated CLI tool:
+`mascotdia-prep` replaces Mascot Distiller's raw preprocessing, two-stage precursor detection, and label-free precursor-ion quantification in a standalone Numba-accelerated CLI tool:
 
 - **Native Thermo `.raw` & streaming `.mzML`/`.mzML.gz` readers**: Uses Thermo's cross-platform `.NET 8` `RawFileReader` (`coreclr`, including `MassAnalyzerASTMS` for **Orbitrap Astral**) with full 64-bit `m/z` precision, or streams `.mzML`/`.mzML.gz` (supporting zlib, MS-Numpress, unit-exact `RTINSECONDS`, and fallback parabolic centroiding for profile scans).
-- **Stage 1 — Full-scan MS1 Averagine deconvolution**: De-isotopes each full Orbitrap MS1 survey scan *before* slicing by DIA isolation bounds (preserving the ~35% of narrow 2 Th Astral window precursors near the upper window boundary whose `M+1`/`M+2` peaks fall outside the window), resolves interleaved chimeric envelopes via upper-capped Averagine subtraction, and merges persistent precursors across flanking MS1 cycles.
-- **Stage 2a — MS2 unfragmented precursor rescue**: Detects residual unfragmented precursor isotope clusters inside the MS2 isolation window when selective narrow-window ion accumulation in the Astral analyzer captures low-abundance peptides missed in full-scan MS1.
-- **Stage 2b — MS2 complementary `b+/y+` pair `MH+` voting**: Infers missing precursors directly from disjoint complementary fragment pairs summing to `MH+ + H+` within narrow 2–10 Th isolation window mass bands.
-- **MS2 `13C` de-isotoping & cleanup**: Strips non-monoisotopic `13C` fragment peaks while preserving native `1+`/`2+` fragment `m/z` coordinates for Mascot + MS²PIP (`--ms2-deisotope keep_mz`, or optional `decharge_mh` / `off`), removes residual unfragmented precursor peaks inside the isolation window, and applies windowed top-*N*-per-100-Da noise filtering.
+- **Chromatographic MS1/MS2 Apex Gating (`--apex-cycles`)**: Tracks each precursor across consecutive DIA cycles and emits `PEPMASS=` queries only around its local chromatographic elution apex (shrinking 2 Th Astral DIA MGFs by ~4–5× and speeding up Mascot Server 3.2 searches without diluting FDR on LC peak tails).
+- **Two-Stage Precursor Detection**:
+  - *Stage 1:* Full-scan Orbitrap MS1 Averagine deconvolution (with FTMS sinc-ringing sideband suppression) *before* slicing by DIA window bounds.
+  - *Stage 2a & 2b:* Rescues low-MS1 peptides directly from Astral MS2 spectra via residual unfragmented precursor isotope envelopes and disjoint complementary `b+/y+` fragment pair `MH+` voting.
+- **Precursor-Ion DIA XIC Quantification & ProteoBench Export (`mascotdia-prep quantify`)**:
+  - Parses Mascot Server 3.2 exports in **`mzIdentML` (`.mzid`/`.mzid.gz`)**, **CSV (`export_dat_2.pl`)**, and **`.dat`** formats (converting modifications to **ProForma 2.0** and filtering decoys at 1% FDR).
+  - Performs nonlinear cross-run retention-time alignment and targeted XIC integration across all replicates using either **MS2 top-6 co-eluting `b/y` fragment XIC areas** (`--quant-signal ms2`, default, with Pearson co-elution interference rejection) or **MS1 `M0..M+2` isotope XIC areas** (`--quant-signal ms1`).
+  - Outputs a ready-to-upload **ProteoBench Custom `.tsv`** (`Sequence`, `Modified sequence`, `Charge`, `Proteins`, plus un-imputed per-run intensities) and companion `.params.txt` file.
 
 ## Installation
 
@@ -25,24 +29,28 @@ Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/). For direct Thermo 
 uv sync
 ```
 
-## Usage
+## End-to-End ProteoBench MascotDIA Workflow
 
 ```bash
-# Inspect scan counts, analyzers (FTMS / Astral), and DIA window widths
-uv run mascotdia-prep inspect path/to/AstralDIA_run.raw
+# 1. Inspect an Orbitrap or Astral DIA .raw / .mzML file
+uv run mascotdia-prep inspect path/to/LFQ_Astral_DIA_15min_50ng_Condition_A_REP1.raw
 
-# Convert a Thermo .raw or .mzML file (auto-detects 'astral' vs 'orbitrap' preset)
-uv run mascotdia-prep convert path/to/AstralDIA_run.raw -o AstralDIA_mascot.mgf -j 6
+# 2. Batch-convert all 6 benchmark .raw files into compact apex-gated Mascot 3.2 MGFs
+uv run mascotdia-prep convert /path/to/astral_raws/ -o /path/to/mgf_out/ -j 8
 
-# Batch-convert a folder of Astral .raw files into gzip-compressed MGFs
-uv run mascotdia-prep convert /path/to/raw_folder/ -o /path/to/mgf_out/ --preset astral --gzip -j 8
+# 3. Search the 6 MGFs on Mascot Server 3.2 against the ProteoBench HYE FASTA
+#    (Percolator / MS2Rescore enabled) and export results (.mzid, .csv, or .dat).
+
+# 4. Quantify precursor ions across all 6 .raw files and export ProteoBench Custom TSV
+#    (default --quant-signal ms2 integrates top-6 co-eluting b/y fragment XICs;
+#     use --quant-signal ms1 to compare Orbitrap MS1 isotope XIC quantification!)
+uv run mascotdia-prep quantify \
+    --mascot /path/to/mascot_exports/ \
+    --raw /path/to/astral_raws/ \
+    --output proteobench_mascotdia_ms2.tsv \
+    --quant-signal ms2 \
+    -j 8
 ```
-
-## Submitting to Mascot Server 3.2
-
-Upload the generated `.mgf` via Mascot Server 3.2 (`ms-searchform.exe`, `nph-mascot.exe`, or Mascot Daemon). `DATA_INDEPENDENT_ACQUISITION=1` is embedded in the MGF header; enable **Percolator / MS²Rescore** in your Mascot 3.2 search settings for optimal DIA peptide and protein identification sensitivity.
-
-> **Note on Quantification:** Mascot Server 3.2 performs DIA peptide/protein identification and FDR rescoring, whereas XIC-based MS1 quantification in Matrix Science's suite lives in Mascot Distiller. Pair Mascot 3.2 `.dat`/`mzIdentML` outputs with an external quantification tool (e.g., FlashLFQ, IonQuant, OpenMS, or Skyline) if MS1/MS2 LFQ is required.
 
 ## Development
 

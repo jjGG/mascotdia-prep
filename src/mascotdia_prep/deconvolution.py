@@ -417,6 +417,109 @@ def _precompute_all_ms1_envelopes(
 
 
 @numba.njit(cache=True)
+def _compute_ms1_local_apex_rts(
+    ms1_rts: np.ndarray,
+    env_offsets: np.ndarray,
+    env_mz: np.ndarray,
+    env_int: np.ndarray,
+    env_z: np.ndarray,
+    ppm_tol: float,
+    half_window_s: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Find local chromatographic apex RT and MS1 scan hit count per MS1 envelope."""
+    n_ms1 = ms1_rts.shape[0]
+    n_env = env_mz.shape[0]
+    apex_rts = np.empty(n_env, dtype=np.float64)
+    trace_hits = np.ones(n_env, dtype=np.int16)
+    if n_ms1 == 0 or n_env == 0:
+        return apex_rts, trace_hits
+
+    for m in range(n_ms1):
+        rt_m = ms1_rts[m]
+        lo_m = m
+        while lo_m > 0 and (rt_m - ms1_rts[lo_m - 1]) <= half_window_s:
+            lo_m -= 1
+        hi_m = m
+        while hi_m + 1 < n_ms1 and (ms1_rts[hi_m + 1] - rt_m) <= half_window_s:
+            hi_m += 1
+
+        e_start = env_offsets[m]
+        e_stop = env_offsets[m + 1]
+        for e in range(e_start, e_stop):
+            mze = env_mz[e]
+            ze = env_z[e]
+            tol_da = max(mze * ppm_tol * 1.6 * 1e-6, 0.004)
+
+            best_int = float(env_int[e])
+            best_rt = rt_m
+            hits = 1
+
+            for m2 in range(lo_m, hi_m + 1):
+                if m2 == m:
+                    continue
+                s2 = env_offsets[m2]
+                t2 = env_offsets[m2 + 1]
+                if s2 >= t2:
+                    continue
+                sub = env_mz[s2:t2]
+                idx = int(np.searchsorted(sub, mze - tol_da, side="left"))
+                matched_scan = False
+                while s2 + idx < t2 and env_mz[s2 + idx] <= mze + tol_da:
+                    abs2 = s2 + idx
+                    if env_z[abs2] == ze:
+                        matched_scan = True
+                        v2 = float(env_int[abs2])
+                        if v2 > best_int:
+                            best_int = v2
+                            best_rt = ms1_rts[m2]
+                    idx += 1
+                if matched_scan:
+                    hits += 1
+
+            apex_rts[e] = best_rt
+            trace_hits[e] = np.int16(min(hits, 30000))
+
+    return apex_rts, trace_hits
+
+
+@numba.njit(cache=True)
+def _build_same_window_links(
+    ms_levels: np.ndarray,
+    iso_lower: np.ndarray,
+    iso_upper: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Link each MS2 scan to the previous and next MS2 scan of the same DIA window."""
+    n_scans = ms_levels.shape[0]
+    prev_link = np.full(n_scans, -1, dtype=np.int64)
+    next_link = np.full(n_scans, -1, dtype=np.int64)
+
+    # Quantize window center to 0.1 Da bins (0..30000 -> covers up to 3000 m/z).
+    max_bin = 30000
+    last_seen = np.full(max_bin, -1, dtype=np.int64)
+    deltas = np.empty(n_scans, dtype=np.float64)
+    n_deltas = 0
+
+    for s in range(n_scans):
+        if ms_levels[s] != 2 or iso_lower[s] <= 0.0:
+            continue
+        center = 0.5 * (iso_lower[s] + iso_upper[s])
+        b = int(round(center * 10.0))
+        if 0 <= b < max_bin:
+            prev_s = last_seen[b]
+            if prev_s >= 0:
+                prev_link[s] = prev_s
+                next_link[prev_s] = s
+                deltas[n_deltas] = float(s - prev_s)
+                n_deltas += 1
+            last_seen[b] = s
+
+    med_step_scans = 300.0
+    if n_deltas > 0:
+        med_step_scans = float(np.median(deltas[:n_deltas]))
+    return prev_link, next_link, med_step_scans
+
+
+@numba.njit(cache=True)
 def clean_and_deisotope_ms2(
     mzs: np.ndarray,
     intensities: np.ndarray,
@@ -815,6 +918,7 @@ def _is_duplicate_or_isotope_alias(
 @numba.njit(cache=True)
 def _process_all_ms2_numba(
     ms_levels: np.ndarray,
+    rt_seconds: np.ndarray,
     iso_lower: np.ndarray,
     iso_upper: np.ndarray,
     peak_offsets: np.ndarray,
@@ -826,6 +930,11 @@ def _process_all_ms2_numba(
     ms1_env_int: np.ndarray,
     ms1_env_z: np.ndarray,
     ms1_env_cos: np.ndarray,
+    ms1_env_apex_rt: np.ndarray,
+    ms1_env_trace_hits: np.ndarray,
+    prev_win_scan: np.ndarray,
+    next_win_scan: np.ndarray,
+    max_apex_dt_s: float,
     ms1_ppm: float,
     ms2_ppm: float,
     min_charge: int,
@@ -899,6 +1008,10 @@ def _process_all_ms2_numba(
     c_hits = np.empty(cand_cap, dtype=np.int32)
     c_src = np.empty(cand_cap, dtype=np.int8)
     c_score = np.empty(cand_cap, dtype=np.float64)
+    c_apex_rt = np.empty(cand_cap, dtype=np.float64)
+    pruned_mz = np.empty(cand_cap, dtype=np.float64)
+    pruned_z = np.empty(cand_cap, dtype=np.int8)
+    require_multi_ms1 = max_apex_dt_s > 0.0 and n_ms1 >= 12
 
     n_written = 0
     skipped_few_peaks = 0
@@ -941,6 +1054,7 @@ def _process_all_ms2_numba(
         query_lo = lo_win - edge_margin_da
         query_hi = hi_win + edge_margin_da
         n_cand = 0
+        n_pruned = 0
 
         # Stage 1: Collect & merge monoisotopic envelopes from flanking MS1 scans.
         if n_ms1 > 0:
@@ -963,6 +1077,25 @@ def _process_all_ms2_numba(
                     eint_val = float(ms1_env_int[abs_e])
                     ez_val = int(ms1_env_z[abs_e])
                     ecos_val = float(ms1_env_cos[abs_e])
+                    eapex_rt = ms1_env_apex_rt[abs_e]
+                    ehits = int(ms1_env_trace_hits[abs_e])
+
+                    if require_multi_ms1 and ehits < 2 and ecos_val < 0.965:
+                        if n_pruned < cand_cap:
+                            pruned_mz[n_pruned] = emz_val
+                            pruned_z[n_pruned] = np.int8(ez_val)
+                            n_pruned += 1
+                        continue
+
+                    if (
+                        max_apex_dt_s > 0.0
+                        and abs(rt_seconds[s] - eapex_rt) > max_apex_dt_s
+                    ):
+                        if n_pruned < cand_cap:
+                            pruned_mz[n_pruned] = emz_val
+                            pruned_z[n_pruned] = np.int8(ez_val)
+                            n_pruned += 1
+                        continue
 
                     match_j = _is_duplicate_or_isotope_alias(
                         emz_val,
@@ -978,6 +1111,7 @@ def _process_all_ms2_numba(
                         c_int_sum[match_j] += eint_val
                         if eint_val > c_int_max[match_j]:
                             c_int_max[match_j] = eint_val
+                            c_apex_rt[match_j] = eapex_rt
                         if ecos_val > c_cos[match_j]:
                             c_cos[match_j] = ecos_val
                         c_mz[match_j] = c_mz_wsum[match_j] / c_int_sum[match_j]
@@ -991,6 +1125,7 @@ def _process_all_ms2_numba(
                         c_cos[n_cand] = ecos_val
                         c_hits[n_cand] = 1
                         c_src[n_cand] = SOURCE_MS1
+                        c_apex_rt[n_cand] = eapex_rt
                         n_cand += 1
 
         for j in range(n_cand):
@@ -1031,6 +1166,61 @@ def _process_all_ms2_numba(
                     uz_val = int(u_z[u])
                     ucos_val = float(u_cos[u])
 
+                    # Do not re-add an off-apex tail precursor already pruned by MS1.
+                    if (
+                        n_pruned > 0
+                        and _is_duplicate_or_isotope_alias(
+                            umz_val,
+                            uz_val,
+                            pruned_mz,
+                            pruned_z,
+                            n_pruned,
+                            ms2_ppm,
+                            True,
+                        )
+                        >= 0
+                    ):
+                        continue
+
+                    # When apex gating is active, also require Stage 2a unfragmented
+                    # precursor to be a local MS2 intensity apex across adjacent cycles
+                    # of the same DIA window.
+                    if max_apex_dt_s > 0.0:
+                        tol_u = max(umz_val * ms2_ppm * 1.5 * 1e-6, 0.005)
+                        is_ms2_apex = True
+                        prev_s = prev_win_scan[s]
+                        if prev_s >= 0:
+                            ps0 = peak_offsets[prev_s]
+                            ps1 = peak_offsets[prev_s + 1]
+                            p_idx = _find_peak_in_window(
+                                peak_mz[ps0:ps1],
+                                peak_intensity[ps0:ps1].astype(np.float64),
+                                umz_val,
+                                tol_u,
+                            )
+                            if (
+                                p_idx >= 0
+                                and float(peak_intensity[ps0 + p_idx]) > uint_val * 1.05
+                            ):
+                                is_ms2_apex = False
+                        next_s = next_win_scan[s]
+                        if is_ms2_apex and next_s >= 0:
+                            ns0 = peak_offsets[next_s]
+                            ns1 = peak_offsets[next_s + 1]
+                            n_idx = _find_peak_in_window(
+                                peak_mz[ns0:ns1],
+                                peak_intensity[ns0:ns1].astype(np.float64),
+                                umz_val,
+                                tol_u,
+                            )
+                            if (
+                                n_idx >= 0
+                                and float(peak_intensity[ns0 + n_idx]) > uint_val * 1.05
+                            ):
+                                is_ms2_apex = False
+                        if not is_ms2_apex:
+                            continue
+
                     match_j = _is_duplicate_or_isotope_alias(
                         umz_val,
                         uz_val,
@@ -1053,9 +1243,30 @@ def _process_all_ms2_numba(
                         n_cand += 1
 
         # Stage 2b: Complementary b+/y+ pair MH+ voting on narrow windows.
+        # When apex gating is active, only run Stage 2b on local 3-cycle MS2 TIC apexes.
+        allow_stage2_comp = enable_stage2_comp
+        if allow_stage2_comp and max_apex_dt_s > 0.0:
+            cur_tic = 0.0
+            for fi in range(fint.shape[0]):
+                cur_tic += float(fint[fi])
+            prev_s = prev_win_scan[s]
+            if prev_s >= 0:
+                p_tic = 0.0
+                for pi in range(peak_offsets[prev_s], peak_offsets[prev_s + 1]):
+                    p_tic += float(peak_intensity[pi])
+                if p_tic > cur_tic * 1.15:
+                    allow_stage2_comp = False
+            next_s = next_win_scan[s]
+            if allow_stage2_comp and next_s >= 0:
+                n_tic = 0.0
+                for ni in range(peak_offsets[next_s], peak_offsets[next_s + 1]):
+                    n_tic += float(peak_intensity[ni])
+                if n_tic > cur_tic * 1.15:
+                    allow_stage2_comp = False
+
         win_width = hi_win - lo_win
         if (
-            enable_stage2_comp
+            allow_stage2_comp
             and win_width <= max_comp_window_da
             and n_cand < max_prec_per_scan
             and n_cand < cand_cap
@@ -1077,6 +1288,20 @@ def _process_all_ms2_numba(
             for b in range(bmz.shape[0]):
                 bmz_val = bmz[b]
                 bz_val = int(bz[b])
+                if (
+                    n_pruned > 0
+                    and _is_duplicate_or_isotope_alias(
+                        bmz_val,
+                        bz_val,
+                        pruned_mz,
+                        pruned_z,
+                        n_pruned,
+                        ms2_ppm * 1.5,
+                        True,
+                    )
+                    >= 0
+                ):
+                    continue
                 match_j = _is_duplicate_or_isotope_alias(
                     bmz_val,
                     bz_val,
@@ -1212,6 +1437,32 @@ def process_dia_run(run: MSRun, config: ConversionConfig) -> ProcessedMS2Batch:
         min_peaks_in_env=config.min_ms1_peaks_in_envelope,
     )
 
+    ms1_rts = run.rt_seconds[ms1_indices] if ms1_indices.size > 0 else np.empty(0)
+    prev_win_scan, next_win_scan, med_step_scans = _build_same_window_links(
+        run.ms_levels,
+        run.isolation_lower_mz,
+        run.isolation_upper_mz,
+    )
+
+    if config.apex_max_cycles > 0 and run.n_scans > 1:
+        total_rt_span = max(1.0, float(np.max(run.rt_seconds) - np.min(run.rt_seconds)))
+        mean_scan_dt = total_rt_span / float(max(1, run.n_scans - 1))
+        cycle_time_s = max(0.30, med_step_scans * mean_scan_dt)
+        max_apex_dt_s = (0.60 + 0.50 * float(config.apex_max_cycles - 1)) * cycle_time_s
+        ms1_env_apex_rt, ms1_env_trace_hits = _compute_ms1_local_apex_rts(
+            ms1_rts=ms1_rts,
+            env_offsets=ms1_env_offsets,
+            env_mz=ms1_env_mz,
+            env_int=ms1_env_int,
+            env_z=ms1_env_z,
+            ppm_tol=config.ms1_ppm,
+            half_window_s=config.apex_window_seconds,
+        )
+    else:
+        max_apex_dt_s = 0.0
+        ms1_env_apex_rt = np.zeros(ms1_env_mz.shape[0], dtype=np.float64)
+        ms1_env_trace_hits = np.ones(ms1_env_mz.shape[0], dtype=np.int16)
+
     match config.ms2_deisotope:
         case "off":
             deiso_mode = 0
@@ -1235,6 +1486,7 @@ def process_dia_run(run: MSRun, config: ConversionConfig) -> ProcessedMS2Batch:
         skipped_noprec,
     ) = _process_all_ms2_numba(
         ms_levels=run.ms_levels,
+        rt_seconds=run.rt_seconds,
         iso_lower=run.isolation_lower_mz,
         iso_upper=run.isolation_upper_mz,
         peak_offsets=run.peak_offsets,
@@ -1246,6 +1498,11 @@ def process_dia_run(run: MSRun, config: ConversionConfig) -> ProcessedMS2Batch:
         ms1_env_int=ms1_env_int,
         ms1_env_z=ms1_env_z,
         ms1_env_cos=ms1_env_cos,
+        ms1_env_apex_rt=ms1_env_apex_rt,
+        ms1_env_trace_hits=ms1_env_trace_hits,
+        prev_win_scan=prev_win_scan,
+        next_win_scan=next_win_scan,
+        max_apex_dt_s=max_apex_dt_s,
         ms1_ppm=config.ms1_ppm,
         ms2_ppm=config.ms2_ppm,
         min_charge=config.min_charge,
