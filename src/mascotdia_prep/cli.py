@@ -1,0 +1,455 @@
+"""Command-line interface for generating Mascot Server 3.2 DIA peak lists."""
+
+from __future__ import annotations
+
+import sys
+import time
+from pathlib import Path
+from typing import Annotated, Literal
+
+import cyclopts
+import numpy as np
+from cyclopts import Parameter
+from loguru import logger
+from rich.console import Console
+from rich.table import Table
+
+from mascotdia_prep.mgf_writer import (
+    convert_run_to_mascot_dia_mgf,
+    median_isolation_width,
+)
+from mascotdia_prep.models import ConversionConfig, ConversionStats, Ms2DeisotopeMode
+from mascotdia_prep.readers import load_ms_run
+
+CliPreset = Literal["auto", "astral", "orbitrap"]
+
+app = cyclopts.App(
+    name="mascotdia-prep",
+    help=(
+        "Generate Mascot Server 3.2 DIA multi-PEPMASS MGF peak lists from Thermo "
+        "Orbitrap and Astral (.raw / .mzML / .mzML.gz) without Mascot Distiller."
+    ),
+)
+console = Console()
+
+
+def _configure_logging(verbose: bool) -> None:
+    """Configure loguru stderr sink."""
+    logger.remove()
+    level = "DEBUG" if verbose else "INFO"
+    logger.add(
+        sys.stderr,
+        level=level,
+        format="<green>{time:HH:mm:ss}</green> | <level>{level:<7}</level> | {message}",
+    )
+
+
+def _discover_inputs(inputs: list[Path]) -> list[Path]:
+    """Expand input file paths and directories into `.raw` / `.mzML` files."""
+    resolved: list[Path] = []
+    for item in inputs:
+        if not item.exists():
+            raise FileNotFoundError(f"Input path not found: {item}")
+        if item.is_dir():
+            for child in sorted(item.iterdir()):
+                lname = child.name.lower()
+                if child.is_file() and (
+                    lname.endswith(".raw")
+                    or lname.endswith(".mzml")
+                    or lname.endswith(".mzml.gz")
+                ):
+                    resolved.append(child)
+        else:
+            resolved.append(item)
+
+    if not resolved:
+        raise ValueError("No .raw, .mzML, or .mzML.gz files found in provided inputs.")
+    return resolved
+
+
+def _resolve_output_path(
+    input_file: Path,
+    output: Path | None,
+    batch_mode: bool,
+    compress_gz: bool,
+) -> Path:
+    """Determine destination `.mgf` or `.mgf.gz` path for an input run."""
+    ext = ".mgf.gz" if compress_gz else ".mgf"
+    stem = input_file.name
+    for suf in (".mzml.gz", ".mzML.gz", ".mzml", ".mzML", ".raw", ".RAW"):
+        if stem.endswith(suf):
+            stem = stem[: -len(suf)]
+            break
+
+    if output is None:
+        return input_file.with_name(f"{stem}_mascotdia{ext}")
+
+    if batch_mode or output.is_dir() or output.suffix == "":
+        output.mkdir(parents=True, exist_ok=True)
+        return output / f"{stem}_mascotdia{ext}"
+
+    return output
+
+
+def _build_effective_config(
+    preset: CliPreset,
+    is_astral: bool,
+    med_window_da: float,
+    ms1_ppm: float | None,
+    ms2_ppm: float | None,
+    min_charge: int | None,
+    max_charge: int | None,
+    ms1_cycles: int | None,
+    max_precursors: int | None,
+    ms2_deisotope: Ms2DeisotopeMode | None,
+    unfragmented: bool | None,
+    complementary: bool | None,
+    strip_window_ms2: bool | None,
+    top_n_per_100da: int | None,
+    max_ms2_peaks: int | None,
+    min_ms2_peaks: int | None,
+    processes: int,
+) -> ConversionConfig:
+    """Build a `ConversionConfig` from auto/explicit preset plus user overrides."""
+    if preset == "auto":
+        chosen = "astral" if (is_astral or (0.0 < med_window_da <= 4.5)) else "orbitrap"
+    else:
+        chosen = preset
+
+    base = ConversionConfig.from_preset(chosen)
+    updates: dict[str, object] = {"raw_reader_processes": processes}
+    if ms1_ppm is not None:
+        updates["ms1_ppm"] = ms1_ppm
+    if ms2_ppm is not None:
+        updates["ms2_ppm"] = ms2_ppm
+    if min_charge is not None:
+        updates["min_charge"] = min_charge
+    if max_charge is not None:
+        updates["max_charge"] = max_charge
+    if ms1_cycles is not None:
+        updates["ms1_flanking_cycles"] = ms1_cycles
+    if max_precursors is not None:
+        updates["max_precursors_per_scan"] = max_precursors
+    if ms2_deisotope is not None:
+        updates["ms2_deisotope"] = ms2_deisotope
+    if unfragmented is not None:
+        updates["enable_ms2_unfragmented"] = unfragmented
+    if complementary is not None:
+        updates["enable_ms2_complementary"] = complementary
+    if strip_window_ms2 is not None:
+        updates["strip_isolation_window_ms2"] = strip_window_ms2
+    if top_n_per_100da is not None:
+        updates["top_n_per_100da"] = top_n_per_100da
+    if max_ms2_peaks is not None:
+        updates["max_ms2_peaks"] = max_ms2_peaks
+    if min_ms2_peaks is not None:
+        updates["min_ms2_peaks"] = min_ms2_peaks
+
+    return base.model_copy(update=updates)
+
+
+def _render_stats_table(
+    stats: ConversionStats,
+    preset_used: str,
+    written_paths: list[Path],
+    total_wall_s: float,
+) -> None:
+    """Print a Rich summary table for a converted run."""
+    table = Table(
+        title=f"Mascot 3.2 DIA MGF Summary — {stats.source_name}",
+        show_header=True,
+        header_style="bold cyan",
+    )
+    table.add_column("Metric", style="bold")
+    table.add_column("Value", justify="right")
+
+    total_bytes = sum(p.stat().st_size for p in written_paths if p.exists())
+    size_mb = total_bytes / (1024.0 * 1024.0)
+    rate = stats.n_ms2_scans_total / max(total_wall_s, 1e-6)
+
+    table.add_row("Detected Mass Analyzers", ", ".join(stats.analyzers) or "Unknown")
+    table.add_row("Active Preset", preset_used)
+    table.add_row("Median Isolation Window", f"{stats.median_window_width_da:.2f} Th")
+    table.add_row("MS1 Survey Scans", f"{stats.n_ms1_scans:,}")
+    table.add_row("MS2 DIA Scans (Total)", f"{stats.n_ms2_scans_total:,}")
+    table.add_row("MS2 DIA Scans Written", f"{stats.n_ms2_scans_written:,}")
+    table.add_row(
+        "MS2 Skipped (< min peaks / 0 precursors)",
+        f"{stats.n_ms2_skipped_few_peaks:,} / {stats.n_ms2_skipped_no_precursors:,}",
+    )
+    table.add_row(
+        "Total Mascot Queries (PEPMASS lines)",
+        f"{stats.total_precursors_written:,}",
+    )
+    table.add_row(
+        "Mean Precursors / Written Scan",
+        f"{stats.mean_precursors_per_written_scan:.2f}",
+    )
+    table.add_row(
+        "Precursors by Stage (MS1 / MS2-Unfrag / MS2-b+y)",
+        f"{stats.precursors_from_ms1:,} / "
+        f"{stats.precursors_from_ms2_unfragmented:,} / "
+        f"{stats.precursors_from_ms2_complementary:,}",
+    )
+    table.add_row(
+        "Output File(s)",
+        ", ".join(str(p) for p in written_paths) + f" ({size_mb:.2f} MiB)",
+    )
+    table.add_row(
+        "Total Time (Deconv + MGF / incl. IO)",
+        f"{stats.elapsed_seconds:.2f}s / {total_wall_s:.2f}s ({rate:,.0f} MS2/s)",
+    )
+    console.print(table)
+
+
+@app.command
+def convert(
+    inputs: Annotated[
+        list[Path],
+        Parameter(help="One or more Thermo .raw / .mzML / .mzML.gz files or folders."),
+    ],
+    *,
+    output: Annotated[
+        Path | None,
+        Parameter(
+            name=["--output", "-o"],
+            help="Output .mgf/.mgf.gz file (single input) or output directory.",
+        ),
+    ] = None,
+    preset: Annotated[
+        CliPreset,
+        Parameter(
+            name=["--preset", "-p"],
+            help=(
+                "Instrument preset: 'auto' (detects Astral vs Orbitrap), "
+                "'astral', or 'orbitrap'."
+            ),
+        ),
+    ] = "auto",
+    ms1_ppm: Annotated[
+        float | None,
+        Parameter(help="Override Orbitrap MS1 mass tolerance in ppm."),
+    ] = None,
+    ms2_ppm: Annotated[
+        float | None,
+        Parameter(help="Override MS2 fragment mass tolerance in ppm."),
+    ] = None,
+    min_charge: Annotated[
+        int | None,
+        Parameter(help="Minimum precursor charge state (default: 2)."),
+    ] = None,
+    max_charge: Annotated[
+        int | None,
+        Parameter(help="Maximum precursor charge state (default: 5)."),
+    ] = None,
+    ms1_cycles: Annotated[
+        int | None,
+        Parameter(help="Flanking MS1 cycles inspected on each side of an MS2 scan."),
+    ] = None,
+    max_precursors: Annotated[
+        int | None,
+        Parameter(help="Maximum PEPMASS entries written per MS2 spectrum."),
+    ] = None,
+    ms2_deisotope: Annotated[
+        Ms2DeisotopeMode | None,
+        Parameter(
+            help=(
+                "MS2 fragment de-isotoping: 'keep_mz' (default), "
+                "'decharge_mh', or 'off'."
+            )
+        ),
+    ] = None,
+    unfragmented: Annotated[
+        bool | None,
+        Parameter(help="Enable/disable Stage 2a MS2 unfragmented precursor rescue."),
+    ] = None,
+    complementary: Annotated[
+        bool | None,
+        Parameter(help="Enable/disable Stage 2b complementary b+/y+ pair rescue."),
+    ] = None,
+    strip_window_ms2: Annotated[
+        bool | None,
+        Parameter(help="Strip residual unfragmented precursor peaks from MS2 output."),
+    ] = None,
+    top_n_per_100da: Annotated[
+        int | None,
+        Parameter(help="Maximum MS2 peaks retained per 100 Da window."),
+    ] = None,
+    max_ms2_peaks: Annotated[
+        int | None,
+        Parameter(help="Maximum total MS2 fragment peaks per spectrum."),
+    ] = None,
+    min_ms2_peaks: Annotated[
+        int | None,
+        Parameter(help="Minimum cleaned MS2 peaks required to write a spectrum."),
+    ] = None,
+    split_queries: Annotated[
+        int,
+        Parameter(
+            help=(
+                "Split output into multiple MGFs when PEPMASS count exceeds N "
+                "(0 = single file)."
+            )
+        ),
+    ] = 0,
+    gzip_output: Annotated[
+        bool,
+        Parameter(name=["--gzip", "-z"], help="Write gzip-compressed .mgf.gz output."),
+    ] = False,
+    processes: Annotated[
+        int,
+        Parameter(
+            name=["--processes", "-j"],
+            help="Worker processes for native Thermo .raw loading.",
+        ),
+    ] = 4,
+    verbose: Annotated[
+        bool,
+        Parameter(name=["--verbose", "-v"], help="Enable debug logging."),
+    ] = False,
+) -> None:
+    """Convert Thermo Orbitrap / Astral DIA file(s) into Mascot Server 3.2 DIA MGF."""
+    _configure_logging(verbose)
+    files = _discover_inputs(inputs)
+    batch_mode = len(files) > 1
+    loader_cfg = ConversionConfig(raw_reader_processes=processes)
+
+    for file_path in files:
+        t_start = time.perf_counter()
+        run = load_ms_run(file_path, config=loader_cfg)
+        med_win = median_isolation_width(run)
+        eff_cfg = _build_effective_config(
+            preset=preset,
+            is_astral=run.is_astral,
+            med_window_da=med_win,
+            ms1_ppm=ms1_ppm,
+            ms2_ppm=ms2_ppm,
+            min_charge=min_charge,
+            max_charge=max_charge,
+            ms1_cycles=ms1_cycles,
+            max_precursors=max_precursors,
+            ms2_deisotope=ms2_deisotope,
+            unfragmented=unfragmented,
+            complementary=complementary,
+            strip_window_ms2=strip_window_ms2,
+            top_n_per_100da=top_n_per_100da,
+            max_ms2_peaks=max_ms2_peaks,
+            min_ms2_peaks=min_ms2_peaks,
+            processes=processes,
+        )
+        out_path = _resolve_output_path(
+            input_file=file_path,
+            output=output,
+            batch_mode=batch_mode,
+            compress_gz=gzip_output,
+        )
+        logger.info(
+            "Processing '{}' (preset={}, analyzers={}, median_window={:.2f} Th)...",
+            file_path.name,
+            eff_cfg.preset,
+            ",".join(run.analyzers),
+            med_win,
+        )
+        stats, written = convert_run_to_mascot_dia_mgf(
+            run=run,
+            output_path=out_path,
+            config=eff_cfg,
+            split_max_queries=split_queries,
+        )
+        total_wall = time.perf_counter() - t_start
+        _render_stats_table(
+            stats=stats,
+            preset_used=eff_cfg.preset,
+            written_paths=written,
+            total_wall_s=total_wall,
+        )
+
+
+@app.command
+def inspect(
+    input_file: Annotated[
+        Path,
+        Parameter(help="Thermo .raw, .mzML, or .mzML.gz file to inspect."),
+    ],
+    *,
+    processes: Annotated[
+        int,
+        Parameter(
+            name=["--processes", "-j"], help="Worker processes for .raw loading."
+        ),
+    ] = 4,
+    verbose: Annotated[
+        bool,
+        Parameter(name=["--verbose", "-v"], help="Enable debug logging."),
+    ] = False,
+) -> None:
+    """Inspect DIA scan structure, analyzers, and isolation windows of an MS file."""
+    _configure_logging(verbose)
+    cfg = ConversionConfig(raw_reader_processes=processes)
+    run = load_ms_run(input_file, config=cfg)
+
+    peak_counts = np.diff(run.peak_offsets)
+    ms1_mask = run.ms_levels == 1
+    ms2_mask = run.ms_levels == 2
+
+    med_ms1_peaks = float(np.median(peak_counts[ms1_mask])) if np.any(ms1_mask) else 0.0
+    med_ms2_peaks = float(np.median(peak_counts[ms2_mask])) if np.any(ms2_mask) else 0.0
+    rt_min = float(np.min(run.rt_seconds)) / 60.0 if run.n_scans > 0 else 0.0
+    rt_max = float(np.max(run.rt_seconds)) / 60.0 if run.n_scans > 0 else 0.0
+
+    valid_win = ms2_mask & (run.isolation_upper_mz > run.isolation_lower_mz)
+    if np.any(valid_win):
+        widths = run.isolation_upper_mz[valid_win] - run.isolation_lower_mz[valid_win]
+        win_min = float(np.min(widths))
+        win_med = float(np.median(widths))
+        win_max = float(np.max(widths))
+        mz_span_lo = float(np.min(run.isolation_lower_mz[valid_win]))
+        mz_span_hi = float(np.max(run.isolation_upper_mz[valid_win]))
+        centers = np.round(
+            0.5
+            * (run.isolation_lower_mz[valid_win] + run.isolation_upper_mz[valid_win]),
+            2,
+        )
+        n_unique_win = int(np.unique(centers).size)
+    else:
+        win_min = win_med = win_max = mz_span_lo = mz_span_hi = 0.0
+        n_unique_win = 0
+
+    recommended = "astral" if (run.is_astral or (0.0 < win_med <= 4.5)) else "orbitrap"
+
+    table = Table(
+        title=f"DIA Acquisition Overview — {input_file.name}",
+        show_header=True,
+        header_style="bold green",
+    )
+    table.add_column("Property", style="bold")
+    table.add_column("Value", justify="right")
+    table.add_row("Mass Analyzers", ", ".join(run.analyzers))
+    table.add_row("Orbitrap Astral Detected", "Yes" if run.is_astral else "No")
+    table.add_row("Recommended Preset", recommended)
+    table.add_row(
+        "Total Scans (MS1 / MS2)", f"{run.n_scans:,} ({run.n_ms1:,} / {run.n_ms2:,})"
+    )
+    if run.n_ms1 > 0:
+        table.add_row("Mean MS2 Scans per MS1 Cycle", f"{run.n_ms2 / run.n_ms1:.1f}")
+    table.add_row("Retention Time Span", f"{rt_min:.2f} – {rt_max:.2f} min")
+    table.add_row("DIA Isolation Range", f"{mz_span_lo:.2f} – {mz_span_hi:.2f} m/z")
+    table.add_row("Unique DIA Windows", f"{n_unique_win:,}")
+    table.add_row(
+        "Window Width (Min / Median / Max)",
+        f"{win_min:.2f} / {win_med:.2f} / {win_max:.2f} Th",
+    )
+    table.add_row(
+        "Median Centroid Peaks (MS1 / MS2)",
+        f"{med_ms1_peaks:,.0f} / {med_ms2_peaks:,.0f}",
+    )
+    console.print(table)
+
+
+def main() -> None:
+    """Entry point for the `mascotdia-prep` console script."""
+    app()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,36 @@
+# Virtual environments and build artifacts
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Python / Numba / tool caches
+__pycache__/
+*.py[cod]
+*.nbc
+*.nbi
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS / editor files
+.DS_Store
+.idea/
+.vscode/
+
+# Mass spectrometry raw and peak-list files
+*.raw
+*.RAW
+*.d/
+*.mzML
+*.mzml
+*.mzML.gz
+*.mzml.gz
+*.mzXML
+*.mgf
+*.MGF
+*.mgf.gz
+*.hdf
+*.h5
