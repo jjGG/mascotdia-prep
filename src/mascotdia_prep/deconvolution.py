@@ -98,6 +98,69 @@ def _find_peak_in_window(
 
 
 @numba.njit(cache=True)
+def _suppress_ftms_sidebands(
+    mzs: np.ndarray,
+    intensities: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Suppress Orbitrap FTMS apodization ringing side-lobes around strong peaks.
+
+    At 240k resolution (@ m/z 200), FT peak width scales as `(mz / 200)^1.5` and
+    sinc-ringing shoulders appear within ~0.004-0.014 Da of intense peaks at <25%
+    relative height. Removing these shoulders prevents 3x duplicate PEPMASS queries
+    (`M0 - 5 mDa`, `M0`, `M0 + 5 mDa`) around bright peptides.
+    """
+    n = mzs.shape[0]
+    if n < 2:
+        return mzs, intensities
+
+    keep = np.ones(n, dtype=np.bool_)
+    for i in range(n):
+        yi = float(intensities[i])
+        mzi = mzs[i]
+        # Scale FT ringing radius with Orbitrap FWHM ~ m/z^1.5 (0.011 Da at m/z 400).
+        scale = math.pow(max(mzi, 200.0) / 400.0, 1.5)
+        win_da = min(0.030, max(0.008, 0.011 * scale))
+        thresh = yi * 4.0
+
+        # Check left neighbors within win_da.
+        j = i - 1
+        suppressed = False
+        while j >= 0 and (mzi - mzs[j]) <= win_da:
+            if float(intensities[j]) >= thresh:
+                suppressed = True
+                break
+            j -= 1
+
+        if not suppressed:
+            j = i + 1
+            while j < n and (mzs[j] - mzi) <= win_da:
+                if float(intensities[j]) >= thresh:
+                    suppressed = True
+                    break
+                j += 1
+
+        if suppressed:
+            keep[i] = False
+
+    kept = 0
+    for i in range(n):
+        if keep[i]:
+            kept += 1
+    if kept == n:
+        return mzs, intensities
+
+    out_mz = np.empty(kept, dtype=np.float64)
+    out_int = np.empty(kept, dtype=np.float32)
+    pos = 0
+    for i in range(n):
+        if keep[i]:
+            out_mz[pos] = mzs[i]
+            out_int[pos] = intensities[i]
+            pos += 1
+    return out_mz, out_int
+
+
+@numba.njit(cache=True)
 def deisotope_ms1_scan(
     mzs: np.ndarray,
     intensities: np.ndarray,
@@ -106,18 +169,28 @@ def deisotope_ms1_scan(
     max_charge: int,
     min_cosine: float,
     min_peaks_in_env: int,
+    max_m1_interference_ratio: float = 25.0,
+    min_rel_basepeak: float = 5e-4,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Detect monoisotopic precursor envelopes across a full centroided scan.
 
-    Sweeps left-to-right (monoisotopic M0 always precedes M+1, M+2, M+3), tests
-    charges from `max_charge` down to `min_charge` so high-charge clusters are not
-    aliased as half-charge sub-harmonics, upper-caps overlapping M+k peaks before
-    Averagine cosine scoring, and subtracts fitted theoretical intensities to resolve
-    interleaved chimeric isotope clusters.
+    Suppresses FTMS ringing side-lobes, sweeps left-to-right, tests charges from
+    `max_charge` down to `min_charge`, caps moderately overlapped M+k peaks while
+    rejecting tiny baseline blips adjacent to >=25x monster peaks, and subtracts
+    fitted theoretical intensities.
 
     Returns:
         Tuple `(env_mz, env_sum_int, env_charge, env_cosine)` sorted by `env_mz`.
     """
+    if mzs.shape[0] < min_peaks_in_env:
+        return (
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.float32),
+            np.empty(0, dtype=np.int8),
+            np.empty(0, dtype=np.float32),
+        )
+
+    mzs, intensities = _suppress_ftms_sidebands(mzs, intensities)
     n = mzs.shape[0]
     if n < min_peaks_in_env:
         return (
@@ -132,7 +205,7 @@ def deisotope_ms1_scan(
     for i in range(n):
         if work[i] > max_peak:
             max_peak = work[i]
-    noise_floor = max(1e-3, max_peak * 1e-5)
+    noise_floor = max(1e-3, max_peak * min_rel_basepeak)
 
     out_mz = np.empty(n, dtype=np.float64)
     out_int = np.empty(n, dtype=np.float32)
@@ -201,9 +274,19 @@ def deisotope_ms1_scan(
                 else:
                     obs_capped[k] = 0.0
 
-            # M+1 must always be present and at least 15% of expected Averagine height.
+            # M+1 must always be present and within plausible physical bounds.
             if iso_indices[1] < 0 or obs_capped[1] < 0.15 * i0 * r1:
                 continue
+            raw_i1 = work[iso_indices[1]]
+            if raw_i1 > max_m1_interference_ratio * i0 * max(r1, 0.20):
+                continue
+            # When M+1 is heavily interfered (>2.5x expected), require tighter
+            # intra-scan differential isotope spacing so baseline blips ~7 ppm off
+            # from a 100x stronger neighbor peak do not borrow its envelope.
+            if raw_i1 > 2.5 * i0 * max(r1, 0.20):
+                m1_err = abs((mzs[iso_indices[1]] - mz0) - step)
+                if m1_err > max(mz0 * ppm_tol * 0.55 * 1e-6, 0.0012):
+                    continue
             if n_matched < min_peaks_in_env:
                 continue
 
@@ -713,7 +796,10 @@ def _is_duplicate_or_isotope_alias(
     check_1da_alias: bool,
 ) -> int:
     """Return index of matching existing candidate (or -1 if distinct)."""
-    tol_da = max(cand_mz * ppm_tol * 1e-6 * 1.5, 0.004)
+    # Merge same-charge precursors within Mascot's effective precursor tolerance
+    # (~15 ppm minimum) so residual sidebands never create duplicate queries.
+    eff_ppm = max(ppm_tol * 1.8, 15.0)
+    tol_da = max(cand_mz * eff_ppm * 1e-6, 0.006)
     step = C13_C12_DELTA / float(cand_z)
     for j in range(n_existing):
         if existing_z[j] != cand_z:
@@ -721,7 +807,7 @@ def _is_duplicate_or_isotope_alias(
         diff = abs(existing_mz[j] - cand_mz)
         if diff <= tol_da:
             return j
-        if check_1da_alias and abs(diff - step) <= tol_da * 1.5:
+        if check_1da_alias and abs(diff - step) <= tol_da * 1.2:
             return j
     return -1
 
@@ -912,7 +998,13 @@ def _process_all_ms2_numba(
             c_score[j] = math.log1p(c_int_max[j]) * c_cos[j] * persistence
 
         # Stage 2a: Residual unfragmented precursor isotope envelopes inside MS2 window.
-        if enable_stage2_unfrag and n_cand < cand_cap:
+        if enable_stage2_unfrag and n_cand < max_prec_per_scan and n_cand < cand_cap:
+            ms2_max_int = 0.0
+            for k_i in range(raw_m2_int.shape[0]):
+                if float(raw_m2_int[k_i]) > ms2_max_int:
+                    ms2_max_int = float(raw_m2_int[k_i])
+            min_unfrag_int = ms2_max_int * 0.02
+
             w_l = int(np.searchsorted(raw_m2_mz, query_lo - 0.1, side="left"))
             w_r = int(np.searchsorted(raw_m2_mz, query_hi + 1.6, side="right"))
             if (w_r - w_l) >= min_env_peaks:
@@ -922,15 +1014,21 @@ def _process_all_ms2_numba(
                     ms2_ppm,
                     min_charge,
                     max_charge,
-                    min_cosine,
+                    max(min_cosine, 0.90),
                     min_env_peaks,
+                    2.2,
+                    0.02,
                 )
                 for u in range(u_mz.shape[0]):
                     umz_val = u_mz[u]
-                    if umz_val < query_lo or umz_val > query_hi:
+                    uint_val = float(u_int[u])
+                    if (
+                        umz_val < query_lo
+                        or umz_val > query_hi
+                        or uint_val < min_unfrag_int
+                    ):
                         continue
                     uz_val = int(u_z[u])
-                    uint_val = float(u_int[u])
                     ucos_val = float(u_cos[u])
 
                     match_j = _is_duplicate_or_isotope_alias(

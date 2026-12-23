@@ -265,3 +265,38 @@ def test_ms2_deisotope_modes() -> None:
         atol=1e-4,
     )
     np.testing.assert_array_equal(dz, [1, 1, 1])
+
+
+def test_ftms_sideband_and_monster_preblip_rejection() -> None:
+    """Reject Orbitrap FTMS sinc-ringing shoulders and 200x monster-peak pre-blips."""
+    # Real peak at 414.71460 (2+, 5.79e6) with +/-5 mDa FT ringing lobes (<10% height)
+    # plus an unrelated 26k baseline blip at 414.21011 (-0.5045 Da, +6.8 ppm off).
+    main_mz, main_int = _make_averagine_cluster(414.71460, 2, 5.79e6, n_isotopes=3)
+    lobe_l_mz, lobe_l_int = _make_averagine_cluster(414.70910, 2, 3.5e5, n_isotopes=3)
+    lobe_r_mz, lobe_r_int = _make_averagine_cluster(414.72010, 2, 2.8e5, n_isotopes=3)
+    blip_mz = np.array([414.21011], dtype=np.float64)
+    blip_int = np.array([26205.4], dtype=np.float32)
+
+    mzs, ints = _combine_peaks(
+        [
+            (main_mz, main_int),
+            (lobe_l_mz, lobe_l_int),
+            (lobe_r_mz, lobe_r_int),
+            (blip_mz, blip_int),
+        ],
+        merge_tol_da=1e-4,
+    )
+
+    emz, _, ez, _ = deisotope_ms1_scan(
+        mzs=mzs,
+        intensities=ints,
+        ppm_tol=8.0,
+        min_charge=2,
+        max_charge=5,
+        min_cosine=0.85,
+        min_peaks_in_env=2,
+    )
+
+    assert emz.shape[0] == 1
+    np.testing.assert_allclose(emz[0], 414.71460, atol=1e-5)
+    assert int(ez[0]) == 2
