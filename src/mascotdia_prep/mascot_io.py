@@ -415,10 +415,12 @@ def parse_mascot_mzid(
             float,
             float | None,
             bool,
+            bool,
             tuple[str, ...],
         ]
     ] = []
     saw_explicit_qval = False
+    saw_pass_false = False
 
     with fh:
         context = etree.iterparse(
@@ -525,6 +527,9 @@ def parse_mascot_mzid(
                     stripped_seq, proforma_seq = peptides[pep_ref]
                     charge = int(sii.get("chargeState", "0"))
                     exp_mz = float(sii.get("experimentalMassToCharge", "0.0"))
+                    pass_thresh = sii.get("passThreshold", "true").lower() == "true"
+                    if not pass_thresh:
+                        saw_pass_false = True
 
                     ev_refs = [
                         pe_ref.get("peptideEvidence_ref", "")
@@ -587,6 +592,7 @@ def parse_mascot_mzid(
                             score_val,
                             q_val if q_val is not None else expect_val,
                             is_decoy_psm,
+                            pass_thresh,
                             tuple(sorted(target_accs)),
                         )
                     )
@@ -596,7 +602,7 @@ def parse_mascot_mzid(
         return []
 
     has_decoys = any(r[9] for r in raw_records)
-    if not saw_explicit_qval and has_decoys:
+    if not saw_explicit_qval and has_decoys and not saw_pass_false:
         tdc_q = _compute_tdc_qvalues(
             [r[7] for r in raw_records],
             [r[9] for r in raw_records],
@@ -617,16 +623,27 @@ def parse_mascot_mzid(
             scr,
             qv_or_exp,
             is_dec,
+            pass_th,
             prots,
         ) = rec
         if is_dec or not prots or chg <= 0:
             continue
-        eff_q = (
-            float(tdc_q[idx])
-            if tdc_q.size > 0
-            else (qv_or_exp if qv_or_exp is not None else 1.0)
-        )
-        if eff_q <= fdr_threshold:
+        if saw_explicit_qval:
+            eff_q = qv_or_exp if qv_or_exp is not None else 1.0
+            keep = eff_q <= fdr_threshold
+        elif saw_pass_false:
+            # Mascot mzIdentML encodes the server's 1% Percolator FDR cut directly
+            # in `passThreshold="true"`, while `Mascot:expectation value` holds PEP.
+            eff_q = qv_or_exp if qv_or_exp is not None else 0.0
+            keep = pass_th
+        elif tdc_q.size > 0:
+            eff_q = float(tdc_q[idx])
+            keep = eff_q <= fdr_threshold
+        else:
+            eff_q = qv_or_exp if qv_or_exp is not None else 1.0
+            keep = (eff_q <= fdr_threshold) if pass_th else False
+
+        if keep:
             out.append(
                 MascotPSM(
                     run_name=run_nm,
@@ -658,6 +675,7 @@ def parse_mascot_csv(
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     table_start = -1
     in_var_mods = False
+    csv_fdr_filtered = False
 
     for idx, line in enumerate(lines):
         if "prot_acc" in line and "pep_seq" in line:
@@ -673,6 +691,12 @@ def parse_mascot_csv(
         if not row:
             continue
         head = row[0].strip().lower()
+        if (
+            "false discovery rate" in head
+            or "target fdr" in head
+            or "percolator" in head
+        ):
+            csv_fdr_filtered = True
         if "fixed modifications" in head:
             for cell in row[1:]:
                 for part in cell.split(","):
@@ -720,6 +744,7 @@ def parse_mascot_csv(
                 except ValueError:
                     pass
 
+        has_explicit_qcol = q_raw is not None
         if q_raw is None:
             exp_s = (row.get("pep_expect") or "").strip()
             if exp_s:
@@ -729,7 +754,14 @@ def parse_mascot_csv(
                     pass
 
         eff_q = q_raw if q_raw is not None else 0.0
-        if q_raw is not None and eff_q > fdr_threshold:
+        # When Mascot CSV was exported at a Percolator target FDR (e.g. 1%),
+        # `pep_expect` holds Percolator PEP (typically <= 0.10 at 1% global FDR).
+        max_allowed = (
+            fdr_threshold
+            if (has_explicit_qcol or not csv_fdr_filtered)
+            else max(fdr_threshold, 0.15)
+        )
+        if q_raw is not None and eff_q > max_allowed:
             continue
 
         charge = int(float((row.get("pep_exp_z") or "0").strip() or "0"))
@@ -750,7 +782,7 @@ def parse_mascot_csv(
             except ValueError:
                 pass
 
-        pos_str = row.get("pep_var_mod_pos") or ""
+        pos_str = row.get("pep_var_mod_pos") or row.get("pep_local_mod_pos") or ""
         var_summary = row.get("pep_var_mod") or ""
         loc_mods = _decode_mascot_pos_string(
             pos_str=pos_str,
