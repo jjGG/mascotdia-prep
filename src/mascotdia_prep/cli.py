@@ -57,23 +57,39 @@ def _configure_logging(verbose: bool) -> None:
     )
 
 
+def _is_hidden_path(path: Path, root: Path) -> bool:
+    """Return True if any relative path component starts with '.' (e.g. .venv, .git)."""
+    try:
+        rel_parts = path.relative_to(root).parts
+    except ValueError:
+        rel_parts = path.parts
+    return any(part.startswith(".") for part in rel_parts)
+
+
 def _discover_inputs(inputs: list[Path]) -> list[Path]:
-    """Expand input file paths and directories into `.raw` / `.mzML` files."""
+    """Recursively expand input file paths and folders into `.raw` / `.mzML` files."""
     resolved: list[Path] = []
+    seen: set[Path] = set()
+    valid_exts = (".raw", ".mzml", ".mzml.gz")
     for item in inputs:
         if not item.exists():
             raise FileNotFoundError(f"Input path not found: {item}")
         if item.is_dir():
-            for child in sorted(item.iterdir()):
-                lname = child.name.lower()
-                if child.is_file() and (
-                    lname.endswith(".raw")
-                    or lname.endswith(".mzml")
-                    or lname.endswith(".mzml.gz")
+            for child in sorted(item.rglob("*")):
+                if (
+                    child.is_file()
+                    and not _is_hidden_path(child, item)
+                    and child.name.lower().endswith(valid_exts)
                 ):
-                    resolved.append(child)
+                    real = child.resolve()
+                    if real not in seen:
+                        seen.add(real)
+                        resolved.append(child)
         else:
-            resolved.append(item)
+            real = item.resolve()
+            if real not in seen:
+                seen.add(real)
+                resolved.append(item)
 
     if resolved:
         return resolved
@@ -81,18 +97,29 @@ def _discover_inputs(inputs: list[Path]) -> list[Path]:
 
 
 def _discover_mascot_files(inputs: list[Path]) -> list[Path]:
-    """Expand paths/directories into Mascot `.mzid`, `.mzid.gz`, `.csv`, or `.dat`."""
+    """Recursively expand paths/folders into Mascot `.mzid`, `.csv`, or `.dat`."""
     resolved: list[Path] = []
+    seen: set[Path] = set()
     valid_exts = (".mzid", ".mzid.gz", ".csv", ".dat")
     for item in inputs:
         if not item.exists():
             raise FileNotFoundError(f"Mascot result path not found: {item}")
         if item.is_dir():
-            for child in sorted(item.iterdir()):
-                if child.is_file() and child.name.lower().endswith(valid_exts):
-                    resolved.append(child)
+            for child in sorted(item.rglob("*")):
+                if (
+                    child.is_file()
+                    and not _is_hidden_path(child, item)
+                    and child.name.lower().endswith(valid_exts)
+                ):
+                    real = child.resolve()
+                    if real not in seen:
+                        seen.add(real)
+                        resolved.append(child)
         else:
-            resolved.append(item)
+            real = item.resolve()
+            if real not in seen:
+                seen.add(real)
+                resolved.append(item)
     if not resolved:
         raise ValueError(
             "No Mascot result files (.mzid, .mzid.gz, .csv, .dat) found in inputs."
