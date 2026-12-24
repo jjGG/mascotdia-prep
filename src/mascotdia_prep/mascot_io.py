@@ -89,6 +89,63 @@ def is_decoy_accession(accession: str) -> bool:
     return any(acc.startswith(pref) for pref in _DECOY_PREFIXES)
 
 
+def load_fasta_accession_map(fasta_path: Path) -> dict[str, str]:
+    """Build a lookup from bare accession / entry IDs to full `sp|ACC|ID_SPECIES` token.
+
+    Ensures that even if Mascot Database Manager parsed only `P02994` instead of
+    `sp|P02994|EF1A_YEAST`, the full ProteoBench species-tagged identifier is restored.
+    """
+    mapping: dict[str, str] = {}
+    with fasta_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if not line.startswith(">"):
+                continue
+            token = line[1:].strip().split(None, 1)[0]
+            if not token:
+                continue
+            mapping[token] = token
+            if "|" in token:
+                parts = token.split("|")
+                for part in parts[1:]:
+                    if part and part not in mapping:
+                        mapping[part] = token
+    return mapping
+
+
+def remap_psm_accessions(
+    psms: list[MascotPSM],
+    acc_map: dict[str, str],
+) -> list[MascotPSM]:
+    """Enrich PSM protein accessions using `acc_map` from a ProteoBench FASTA."""
+    if not acc_map:
+        return psms
+    remapped: list[MascotPSM] = []
+    n_enriched = 0
+    for psm in psms:
+        new_prots = tuple(sorted({acc_map.get(p, p) for p in psm.proteins}))
+        if new_prots != psm.proteins:
+            n_enriched += 1
+        remapped.append(
+            MascotPSM(
+                run_name=psm.run_name,
+                scan_number=psm.scan_number,
+                rt_seconds=psm.rt_seconds,
+                stripped_sequence=psm.stripped_sequence,
+                modified_sequence=psm.modified_sequence,
+                charge=psm.charge,
+                exp_mz=psm.exp_mz,
+                score=psm.score,
+                q_value=psm.q_value,
+                proteins=new_prots,
+            )
+        )
+    if n_enriched > 0:
+        logger.info(
+            "Restored full species-tagged FASTA identifiers on {} PSMs.", n_enriched
+        )
+    return remapped
+
+
 def normalize_mod_name(
     raw_name: str | None,
     mass_delta: float | None = None,

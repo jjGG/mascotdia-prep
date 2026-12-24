@@ -14,7 +14,12 @@ from loguru import logger
 from rich.console import Console
 from rich.table import Table
 
-from mascotdia_prep.mascot_io import MascotPSM, parse_mascot_results
+from mascotdia_prep.mascot_io import (
+    MascotPSM,
+    load_fasta_accession_map,
+    parse_mascot_results,
+    remap_psm_accessions,
+)
 from mascotdia_prep.mgf_writer import (
     convert_run_to_mascot_dia_mgf,
     median_isolation_width,
@@ -126,6 +131,27 @@ def _discover_mascot_files(inputs: list[Path]) -> list[Path]:
             "No Mascot result files (.mzid, .mzid.gz, .csv, .dat) found in inputs."
         )
     return resolved
+
+
+def _discover_optional_fasta(
+    explicit_fasta: Path | None,
+    search_roots: list[Path],
+) -> Path | None:
+    """Return explicit `--fasta` or first `.fasta`/`.fa` found under `search_roots`."""
+    if explicit_fasta is not None:
+        if not explicit_fasta.exists():
+            raise FileNotFoundError(f"FASTA file not found: {explicit_fasta}")
+        return explicit_fasta
+    for item in search_roots:
+        if item.is_dir():
+            for child in sorted(item.rglob("*")):
+                if (
+                    child.is_file()
+                    and not _is_hidden_path(child, item)
+                    and child.name.lower().endswith((".fasta", ".fa"))
+                ):
+                    return child
+    return None
 
 
 def _resolve_output_path(
@@ -552,6 +578,16 @@ def quantify(
             help="One or more Thermo .raw / .mzML / .mzML.gz files or folders.",
         ),
     ],
+    fasta: Annotated[
+        Path | None,
+        Parameter(
+            name=["--fasta", "-f"],
+            help=(
+                "Optional ProteoBench FASTA file (auto-detected if placed in --raw "
+                "folder) to ensure full species-tagged protein IDs."
+            ),
+        ),
+    ] = None,
     output: Annotated[
         Path,
         Parameter(
@@ -632,6 +668,14 @@ def quantify(
         raise ValueError(
             f"No target PSMs passed FDR <= {fdr} across {len(mascot_files)} file(s)."
         )
+
+    fasta_file = _discover_optional_fasta(fasta, [*raw, *mascot])
+    if fasta_file is not None:
+        logger.info(
+            "Using FASTA '{}' to verify species-tagged protein IDs.", fasta_file.name
+        )
+        acc_map = load_fasta_accession_map(fasta_file)
+        all_psms = remap_psm_accessions(all_psms, acc_map)
 
     ions = build_precursor_ion_library(all_psms)
     logger.info(
