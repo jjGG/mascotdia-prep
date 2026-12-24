@@ -8,6 +8,7 @@ from typing import Literal
 
 import numba
 import numpy as np
+from loguru import logger
 from pydantic import BaseModel, Field
 
 from mascotdia_prep.deconvolution import C13_C12_DELTA, PROTON_MASS, _averagine_ratios
@@ -305,8 +306,17 @@ def build_precursor_ion_library(psms: list[MascotPSM]) -> list[PrecursorIonEntry
             )
 
     entries: list[PrecursorIonEntry] = []
+    skipped_ambiguous = 0
     for mod_seq, chg in sorted(grouped_stripped):
-        mono_mz, frag_mzs = compute_ion_masses_and_fragments(mod_seq, chg)
+        stripped = grouped_stripped[(mod_seq, chg)]
+        if any(aa not in _AA_MONO_MASS for aa in stripped):
+            skipped_ambiguous += 1
+            continue
+        try:
+            mono_mz, frag_mzs = compute_ion_masses_and_fragments(mod_seq, chg)
+        except ValueError:
+            skipped_ambiguous += 1
+            continue
         run_rt_lists = grouped_rts.get((mod_seq, chg), {})
         run_med_rts = {
             rname: float(np.median(vals))
@@ -318,7 +328,7 @@ def build_precursor_ion_library(psms: list[MascotPSM]) -> list[PrecursorIonEntry
         )
         entries.append(
             PrecursorIonEntry(
-                stripped_sequence=grouped_stripped[(mod_seq, chg)],
+                stripped_sequence=stripped,
                 modified_sequence=mod_seq,
                 charge=chg,
                 proteins=tuple(sorted(grouped_prots[(mod_seq, chg)])),
@@ -327,6 +337,13 @@ def build_precursor_ion_library(psms: list[MascotPSM]) -> list[PrecursorIonEntry
                 consensus_rt_s=consensus_rt,
                 run_observed_rt_s=run_med_rts,
             )
+        )
+
+    if skipped_ambiguous > 0:
+        logger.warning(
+            "Skipped {} precursor ion(s) with ambiguous amino-acid codes (e.g. X/B/Z) "
+            "or unsupported modification tags.",
+            skipped_ambiguous,
         )
     return entries
 

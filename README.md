@@ -39,7 +39,13 @@ uv run mascotdia-prep inspect path/to/LFQ_Astral_DIA_15min_50ng_Condition_A_REP1
 uv run mascotdia-prep convert /path/to/astral_raws/ -o /path/to/mgf_out/ -j 8
 
 # 3. Search the 6 MGFs on Mascot Server 3.2 against the ProteoBench HYE FASTA
-#    (Percolator / MS2Rescore enabled) and export results (.mzid, .csv, or .dat).
+#    Recommended settings for Astral DIA:
+#      - Precursor tolerance: 5 ppm (#13C = 0)
+#      - Fragment tolerance:  20 ppm
+#      - Instrument:          ESI-QUAD-TOF (or Orbitrap HCD)
+#      - Fixed / Variable:    Carbamidomethyl (C) / Oxidation (M)
+#      - Machine learning:    Percolator + MS2Rescore ON, Target FDR = 1%
+#    Export results as mzIdentML 1.2 (.mzid) or CSV.
 
 # 4. Quantify precursor ions across all 6 .raw files and export ProteoBench Custom TSV
 #    (default --quant-signal ms2 integrates top-6 co-eluting b/y fragment XICs;

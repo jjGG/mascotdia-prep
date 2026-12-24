@@ -332,7 +332,9 @@ def test_end_to_end_proteobench_ms2_and_ms1_ion_quantification(tmp_path: Path) -
         f'2,"sp|P00002|ENO1_YEAST",2,1,638.0,2,58.0,0.0005,'
         f'ELVISMLIVESK,"Oxidation (M)",0.000001000000.0,"{t_ya}"\n'
         f'1,"sp|P00001|ACTB_HUMAN",3,1,580.0,2,63.0,0.0002,'
-        f'ACPEPTIDER,"",0.0000000000.0,"{t_hb}"\n',
+        f'ACPEPTIDER,"",0.0000000000.0,"{t_hb}"\n'
+        f'3,"tr|H7C3J6|H7C3J6_HUMAN",4,1,407.25,2,50.0,0.001,'
+        f'XALLLPR,"",0.0000000.0,"{t_ha}"\n',
         encoding="utf-8",
     )
 

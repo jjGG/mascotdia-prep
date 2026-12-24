@@ -35,6 +35,7 @@ from mascotdia_prep.quantification import (
 from mascotdia_prep.readers import load_ms_run
 
 CliPreset = Literal["auto", "astral", "orbitrap"]
+CliQuantSignal = Literal["ms2", "ms1", "both"]
 
 app = cyclopts.App(
     name="mascotdia-prep",
@@ -559,12 +560,13 @@ def quantify(
         ),
     ] = Path("proteobench_mascotdia_ions.tsv"),
     quant_signal: Annotated[
-        QuantSignal,
+        CliQuantSignal,
         Parameter(
             name=["--quant-signal", "-s"],
             help=(
                 "XIC signal per precursor ion: 'ms2' (top-N co-eluting b/y fragment "
-                "XICs, default) or 'ms1' (M0..M+2 Orbitrap isotope XICs)."
+                "XICs, default), 'ms1' (M0..M+2 Orbitrap isotope XICs), or 'both' "
+                "(writes both *_ms2.tsv and *_ms1.tsv in a single RAW read pass)."
             ),
         ),
     ] = "ms2",
@@ -638,73 +640,90 @@ def quantify(
         len(all_psms),
     )
 
-    q_cfg = QuantificationConfig(
-        signal=quant_signal,
-        fdr_threshold=fdr,
-        ms1_ppm=ms1_ppm,
-        ms2_ppm=ms2_ppm,
-        top_n_fragments=top_n_fragments,
-        min_coeluting_fragments=min_fragments,
-        min_fragment_correlation=min_corr,
-        direct_rt_window_s=direct_rt_window_s,
-        aligned_rt_window_s=aligned_rt_window_s,
+    signals_to_run: tuple[QuantSignal, ...] = (
+        ("ms2", "ms1") if quant_signal == "both" else (quant_signal,)
     )
+    configs_by_sig = {
+        sig: QuantificationConfig(
+            signal=sig,
+            fdr_threshold=fdr,
+            ms1_ppm=ms1_ppm,
+            ms2_ppm=ms2_ppm,
+            top_n_fragments=top_n_fragments,
+            min_coeluting_fragments=min_fragments,
+            min_fragment_correlation=min_corr,
+            direct_rt_window_s=direct_rt_window_s,
+            aligned_rt_window_s=aligned_rt_window_s,
+        )
+        for sig in signals_to_run
+    }
     loader_cfg = ConversionConfig(raw_reader_processes=processes)
 
     run_names: list[str] = []
-    quant_cols: list[np.ndarray] = []
+    cols_by_sig: dict[QuantSignal, list[np.ndarray]] = {
+        sig: [] for sig in signals_to_run
+    }
     for r_path in raw_files:
         ms_run = load_ms_run(r_path, config=loader_cfg)
-        logger.info(
-            "Quantifying {} precursor ions in '{}' (signal={})...",
-            len(ions),
-            ms_run.source_name,
-            quant_signal,
-        )
-        areas = quantify_run_precursor_ions(ms_run, ions, q_cfg)
         run_names.append(ms_run.source_name)
-        quant_cols.append(areas)
+        for sig in signals_to_run:
+            logger.info(
+                "Quantifying {} precursor ions in '{}' (signal={})...",
+                len(ions),
+                ms_run.source_name,
+                sig,
+            )
+            areas = quantify_run_precursor_ions(ms_run, ions, configs_by_sig[sig])
+            cols_by_sig[sig].append(areas)
 
-    intensity_matrix = np.column_stack(quant_cols)
-    quant_table = IonQuantTable(
-        ions=ions,
-        run_names=tuple(run_names),
-        intensities=intensity_matrix,
-    )
-
-    n_written = write_proteobench_tsv(quant_table, output, layout=layout)
-    params_path = output.with_suffix(".params.txt")
-    write_proteobench_params_file(
-        params_path=params_path,
-        config=q_cfg,
-        run_names=quant_table.run_names,
-        n_total_psms=len(all_psms),
-        n_library_ions=len(ions),
-        n_quantified_ions=n_written,
-    )
     elapsed = time.perf_counter() - t0
+    for sig in signals_to_run:
+        out_path = (
+            output.with_name(f"{output.stem}_{sig}{output.suffix or '.tsv'}")
+            if quant_signal == "both"
+            else output
+        )
+        intensity_matrix = np.column_stack(cols_by_sig[sig])
+        quant_table = IonQuantTable(
+            ions=ions,
+            run_names=tuple(run_names),
+            intensities=intensity_matrix,
+        )
 
-    summary = Table(
-        title="Mascot 3.2 DIA Precursor-Ion Quantification (ProteoBench)",
-        show_header=True,
-        header_style="bold magenta",
-    )
-    summary.add_column("Metric / Run", style="bold")
-    summary.add_column("Value", justify="right")
-    summary.add_row("Quantification Signal", f"{quant_signal.upper()} XIC area")
-    summary.add_row(f"Validated Target PSMs (FDR <= {fdr:.2%})", f"{len(all_psms):,}")
-    summary.add_row("Library Precursor Ions", f"{len(ions):,}")
-    summary.add_row("Quantified Precursor Ions (>=1 run)", f"{n_written:,}")
-    full_comp = int(np.sum(np.all(intensity_matrix > 0.0, axis=1)))
-    summary.add_row("Complete Precursor Ions (all runs)", f"{full_comp:,}")
-    for j, rname in enumerate(run_names):
-        cnt = int(np.sum(intensity_matrix[:, j] > 0.0))
-        pct = 100.0 * cnt / max(1, len(ions))
-        summary.add_row(f"  {rname}", f"{cnt:,} ({pct:.1f}%)")
-    summary.add_row("ProteoBench TSV Output", str(output))
-    summary.add_row("Parameters Log", str(params_path))
-    summary.add_row("Total Wall Time", f"{elapsed:.2f}s")
-    console.print(summary)
+        n_written = write_proteobench_tsv(quant_table, out_path, layout=layout)
+        params_path = out_path.with_suffix(".params.txt")
+        write_proteobench_params_file(
+            params_path=params_path,
+            config=configs_by_sig[sig],
+            run_names=quant_table.run_names,
+            n_total_psms=len(all_psms),
+            n_library_ions=len(ions),
+            n_quantified_ions=n_written,
+        )
+
+        summary = Table(
+            title=f"Mascot 3.2 DIA Precursor-Ion Quantification ({sig.upper()})",
+            show_header=True,
+            header_style="bold magenta",
+        )
+        summary.add_column("Metric / Run", style="bold")
+        summary.add_column("Value", justify="right")
+        summary.add_row("Quantification Signal", f"{sig.upper()} XIC area")
+        summary.add_row(
+            f"Validated Target PSMs (FDR <= {fdr:.2%})", f"{len(all_psms):,}"
+        )
+        summary.add_row("Library Precursor Ions", f"{len(ions):,}")
+        summary.add_row("Quantified Precursor Ions (>=1 run)", f"{n_written:,}")
+        full_comp = int(np.sum(np.all(intensity_matrix > 0.0, axis=1)))
+        summary.add_row("Complete Precursor Ions (all runs)", f"{full_comp:,}")
+        for j, rname in enumerate(run_names):
+            cnt = int(np.sum(intensity_matrix[:, j] > 0.0))
+            pct = 100.0 * cnt / max(1, len(ions))
+            summary.add_row(f"  {rname}", f"{cnt:,} ({pct:.1f}%)")
+        summary.add_row("ProteoBench TSV Output", str(out_path))
+        summary.add_row("Parameters Log", str(params_path))
+        summary.add_row("Total Wall Time", f"{elapsed:.2f}s")
+        console.print(summary)
 
 
 def main() -> None:
