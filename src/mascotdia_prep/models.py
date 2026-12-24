@@ -78,10 +78,10 @@ class ConversionConfig(BaseModel):
     complementary_top_peaks: int = Field(default=50, ge=10, le=150)
     ms2_deisotope: Ms2DeisotopeMode = "keep_mz"
     strip_isolation_window_ms2: bool = True
-    apex_max_cycles: int = Field(default=1, ge=0, le=20)
-    apex_window_seconds: float = Field(default=7.5, gt=1.0, le=120.0)
-    top_n_per_100da: int = Field(default=12, ge=1, le=200)
-    max_ms2_peaks: int = Field(default=150, ge=10, le=5000)
+    apex_max_cycles: int = Field(default=2, ge=0, le=20)
+    apex_window_seconds: float = Field(default=4.5, gt=1.0, le=120.0)
+    top_n_per_100da: int = Field(default=14, ge=1, le=200)
+    max_ms2_peaks: int = Field(default=200, ge=10, le=5000)
     min_ms2_peaks: int = Field(default=8, ge=1, le=500)
     default_isolation_width_da: float = Field(default=2.0, gt=0.2, le=100.0)
     raw_reader_processes: int = Field(default=4, ge=1, le=32)
@@ -123,10 +123,10 @@ class ConversionConfig(BaseModel):
                     max_complementary_window_da=10.0,
                     min_complementary_pairs=3,
                     ms2_deisotope="keep_mz",
-                    apex_max_cycles=1,
-                    apex_window_seconds=7.5,
-                    top_n_per_100da=12,
-                    max_ms2_peaks=150,
+                    apex_max_cycles=2,
+                    apex_window_seconds=4.5,
+                    top_n_per_100da=14,
+                    max_ms2_peaks=200,
                     min_ms2_peaks=8,
                     default_isolation_width_da=2.0,
                 )

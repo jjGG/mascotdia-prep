@@ -359,3 +359,9 @@ def test_chromatographic_apex_gating_prunes_lc_tails() -> None:
     assert 1 <= batch_apex.ms2_scan_indices.shape[0] <= 2
     written_rts = run.rt_seconds[batch_apex.ms2_scan_indices]
     assert np.all(np.abs(written_rts - 108.2) <= 2.2)
+
+    cfg_apex2 = ConversionConfig.from_preset("astral").model_copy(
+        update={"apex_max_cycles": 2, "enable_ms2_complementary": False}
+    )
+    batch_apex2 = process_dia_run(run, cfg_apex2)
+    assert 2 <= batch_apex2.ms2_scan_indices.shape[0] <= 3

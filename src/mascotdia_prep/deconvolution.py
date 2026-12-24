@@ -448,7 +448,7 @@ def _compute_ms1_local_apex_rts(
         for e in range(e_start, e_stop):
             mze = env_mz[e]
             ze = env_z[e]
-            tol_da = max(mze * ppm_tol * 1.6 * 1e-6, 0.004)
+            tol_da = max(mze * ppm_tol * 1e-6, 0.0025)
 
             best_int = float(env_int[e])
             best_rt = rt_m

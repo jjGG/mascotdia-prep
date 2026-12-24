@@ -342,7 +342,7 @@ def convert(
         Parameter(
             help=(
                 "Keep only N DIA cycles around each precursor's chromatographic MS1 "
-                "apex (Astral default: 1, Orbitrap: 2; 0 disables apex filtering)."
+                "apex (default: 2; 0 disables apex filtering)."
             )
         ),
     ] = None,
